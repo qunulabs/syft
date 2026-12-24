@@ -1,0 +1,44 @@
+name: verify
+
+# Builds and tests a change made by hand, and tags it once it is merged into patched. The update
+# action publishes its own result, and a push it makes does not start this.
+
+on:
+  pull_request: {}
+  push:
+    branches: [patched]
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: patched/update.sh --verify
+
+  tag:
+    needs: verify
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: tag
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: |
+          git config user.name "syft-mirror[bot]"
+          git config user.email ""
+          patched/tag.sh

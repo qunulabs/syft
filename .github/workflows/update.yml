@@ -1,0 +1,145 @@
+name: update
+
+# Looks for a new Syft release every night, puts our edits on top, and builds and tests the result.
+# Then it waits: the owner approves the `publish` job once, and that moves `patched` and makes the tag.
+# While one update waits, the next run waits behind it. When anything fails an issue is opened.
+
+on:
+  schedule:
+    - cron: "15 2 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "A Syft release such as v1.60.0. Empty means the newest."
+        required: false
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+jobs:
+  # Runs code nobody here has read yet, so it holds no credential that writes.
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.take.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: patched
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Take the release and test it
+        id: take
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "syft-mirror[bot]"
+          git config user.email ""
+          if [ -n "$VERSION" ]; then set -- "$VERSION"; else set --; fi
+          patched/update.sh "$@"
+          branch=$(git branch --show-current)
+          if [ "$branch" = patched ]; then
+            echo "Nothing new." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "release=${branch#update/}" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Makes the same commit again from the two sources, with git alone, and never runs Syft's code.
+  offer:
+    needs: test
+    if: needs.test.outputs.release != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      commit: ${{ steps.push.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: patched
+      - name: Push it for the approver to read
+        id: push
+        env:
+          RELEASE: ${{ needs.test.outputs.release }}
+        run: |
+          set -euo pipefail
+          [[ $RELEASE =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::'$RELEASE' is not a release"; exit 1; }
+          git config user.name "syft-mirror[bot]"
+          git config user.email ""
+          patched/update.sh --prepare "$RELEASE"
+          branch="update/$RELEASE"
+          # --force: an update that was not approved leaves its branch behind.
+          git push --force origin "HEAD:refs/heads/$branch"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Syft $RELEASE waits for approval"
+            echo
+            echo "It builds with our edits on top, and the tests of the changed packages pass."
+            echo
+            echo "- [What changed in Syft](https://github.com/anchore/syft/releases/tag/$RELEASE)"
+            echo "- [The full difference]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/patched...$branch)"
+            echo
+            echo "Approve to publish and tag it here."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: [test, offer]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The environment holds the one approval: Settings > Environments > publish.
+    environment: publish
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.offer.outputs.commit }}
+          fetch-depth: 0
+      - name: Move patched to the approved commit and tag it
+        env:
+          BRANCH: update/${{ needs.test.outputs.release }}
+        run: |
+          set -euo pipefail
+          git config user.name "syft-mirror[bot]"
+          git config user.email ""
+          # Refused when patched moved while this waited; the next run starts from the new state.
+          git push origin HEAD:refs/heads/patched
+          patched/tag.sh
+          git push origin --delete "$BRANCH"
+
+  report:
+    needs: [test, offer, publish]
+    # A rejected approval is a decision, not a failure.
+    if: always() && (needs.test.result == 'failure' || needs.offer.result == 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="The automatic Syft update stopped"
+          body="Nothing was published, and nothing changed. The last lines of the failed step say why: $RUN
+
+          What to do is in the README, under \"When it stops\"."
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number -q '.[0].number // empty')
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
